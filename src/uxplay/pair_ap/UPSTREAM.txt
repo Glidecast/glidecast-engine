@@ -1,0 +1,2 @@
+77b29bd726b34466ecbbafad000faf52d928c255 2026-10-10
+https://github.com/ejurgensen/pair_ap (MIT). Glidecast changes: libsodium replaced by sodium_compat.h (OpenSSL), client fruit mode removed, server key supplied by the app (pair_server_set_key).
