@@ -62,6 +62,7 @@ typedef struct playback_info_s {
     int num_seekable_time_ranges;
     void *loadedTimeRanges;
     void *seekableTimeRanges;
+    bool ended;   /* Glidecast: set once when the item plays to its end: tells the sender with an event */
 } playback_info_t;
   
 typedef enum video_codec_e {

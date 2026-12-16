@@ -66,6 +66,7 @@ enum {
     AR_HLS_MASTER     = 25,  /* + data: the sender's original HLS master playlist (text) */
     AR_TRUST          = 26,  /* str pairing id, str public key, str name: remember this device */
     AR_CODE_SAVE      = 27,  /* str pairing id, u32 code: the code this device paired with */
+    AR_MEDIA_SELECTION = 28, /* + data: the sender's selectedMediaArray (plist XML): audio / subtitle choice */
     AR_IS_TRUSTED     = 40,  /* req, str public key           -> u8 */
     AR_KEY_FOR        = 41,  /* req, str pairing id           -> str public key ("" = unknown) */
     AR_CODE_FOR       = 42,  /* req, str pairing id           -> str 4-digit code ("" = unknown) */

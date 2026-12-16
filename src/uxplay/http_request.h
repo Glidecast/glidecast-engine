@@ -22,6 +22,7 @@ typedef struct http_request_s http_request_t;
 http_request_t *http_request_init(void);
 
 int http_request_add_data(http_request_t *request, const char *data, size_t datalen);
+char *http_request_take_rest(http_request_t *request, size_t *len);
 int http_request_add_event_data(http_request_t *request, const char *data, size_t datalen);
 bool http_request_parse_event_data(http_request_t *request, char **header, size_t *header_len, char **body, size_t *body_len);
 int http_request_is_complete(http_request_t *request);

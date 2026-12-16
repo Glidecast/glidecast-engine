@@ -42,6 +42,10 @@ struct http_request_s {
     char *data;
     size_t datalen;
     int complete;
+    char *rest;          /* Glidecast: bytes after this request (the next one, sent without waiting) */
+    size_t rest_len;
+    bool started;        /* Glidecast: some of this request has been parsed */
+    bool rtsp_as_http;   /* Glidecast: an RTSP request with a method llhttp only allows in HTTP */
 };
 
 static int
@@ -204,7 +208,10 @@ on_message_complete(llhttp_t *parser)
 
     request->method = llhttp_method_name(request->parser.method);
     request->complete = 1;
-    return 0;
+    if (request->rtsp_as_http) memcpy(request->protocol, "RTSP/1.0", 9);
+    /* Glidecast: stop here, so whatever follows (a sender that doesn't wait for each reply) is
+     * kept for the next request; an RTSP/1.0 request would otherwise refuse it as "after close" */
+    return parser->upgrade ? 0 : HPE_PAUSED;
 }
 
 http_request_t *
@@ -247,6 +254,7 @@ http_request_destroy(http_request_t *request)
             free(request->headers);
         }
         free(request->data);
+        free(request->rest);
         free(request);
     }
 }
@@ -302,12 +310,49 @@ parse_ptth(const char *data, const size_t datalen, size_t *header_len, size_t *b
 int
 http_request_add_data(http_request_t *request, const char *data, size_t datalen)
 {
+    /* Glidecast: an Apple TV takes "PUT /setProperty?... RTSP/1.0" (pyatv sends it), which llhttp
+     * refuses as an RTSP method: parse that request line as HTTP/1.1 and label it RTSP again */
+    char *copy = NULL;
+    if (!request->started && datalen > 4 && !memcmp(data, "PUT ", 4)) {
+        size_t lim = datalen < 1024 ? datalen : 1024;
+        const char *eol = memchr(data, '\r', lim);
+        if (eol && eol - data >= 13 && !memcmp(eol - 8, "RTSP/1.0", 8) && (copy = malloc(datalen))) {
+            memcpy(copy, data, datalen);
+            memcpy(copy + (eol - 8 - data), "HTTP/1.1", 8);
+            request->rtsp_as_http = true;
+            data = copy;
+        }
+    }
+    request->started = true;
     int ret = llhttp_execute(&request->parser, data, datalen);
     if (ret == HPE_PAUSED_UPGRADE) {
         /* support for "Upgrade" to reverse http ("PTTH/1.0") protocol */
         llhttp_resume_after_upgrade(&request->parser);
+    } else if (ret == HPE_PAUSED && request->complete) {
+        const char *end = llhttp_get_error_pos(&request->parser);
+        size_t used = end && end >= data && end <= data + datalen ? (size_t) (end - data) : datalen;
+        if (used < datalen && !request->rest) {
+            request->rest = malloc(datalen - used);
+            if (request->rest) {
+                memcpy(request->rest, data + used, datalen - used);
+                request->rest_len = datalen - used;
+            }
+        }
+        llhttp_resume(&request->parser);
+        ret = HPE_OK;
     }
+    free(copy);
     return ret;
+}
+
+/* Glidecast: the bytes that came after this request, handed over to the caller (free them) */
+char *
+http_request_take_rest(http_request_t *request, size_t *len)
+{
+    char *r = request ? request->rest : NULL;
+    *len = r ? request->rest_len : 0;
+    if (request) { request->rest = NULL; request->rest_len = 0; }
+    return r;
 }
 
 int

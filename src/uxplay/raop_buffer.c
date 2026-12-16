@@ -55,6 +55,9 @@ typedef struct {
 #include <openssl/evp.h>
 #include <openssl/kdf.h>
 unsigned char gc_hk_audio_secret[64];
+/* the stream key itself, when the sender gives it in SETUP ("shk": pyatv, Home Assistant) */
+unsigned char gc_hk_audio_shk[32];
+int gc_hk_audio_shk_set;
 size_t gc_hk_audio_secret_len = 0;
 uint64_t gc_hk_stream_conn_id = 0;
 
@@ -175,6 +178,11 @@ raop_buffer_decrypt(raop_buffer_t *raop_buffer, unsigned char *data, unsigned ch
             logger_log(raop_buffer->logger, LOGGER_INFO, "len %d before decryption:\n%s", payload_size, str);
             free(str);
         }
+    }
+    if (raop_buffer->gc_raw && raop_buffer->gc_key_state == 0 && gc_hk_audio_shk_set) {
+        memcpy(raop_buffer->gc_key, gc_hk_audio_shk, 32);
+        raop_buffer->gc_key_state = 1;
+        raop_buffer->gc_aad = 8;
     }
     if (raop_buffer->gc_raw && raop_buffer->gc_key_state == 0) {
         /* key = HKDF-SHA512(pairing secret, salt "DataStream-Salt<streamConnectionID>",

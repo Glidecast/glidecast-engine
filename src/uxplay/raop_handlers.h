@@ -1033,8 +1033,8 @@ raop_handler_setup(raop_conn_t *conn,
         conn->raop_rtp_mirror = raop_rtp_mirror_init(raop->logger, &raop->callbacks,
                                                      conn->raop_ntp, remote, conn->remotelen, aeskey);
 
-        /* the event port is not used in mirror mode or audio mode */
-        unsigned short event_port = 0;
+        /* Glidecast: iOS doesn't use the event port, but pyatv (Home Assistant) needs one to connect to */
+        unsigned short event_port = gc_event_port();
         plist_t res_event_port_node = plist_new_uint(event_port);
         plist_t res_timing_port_node = plist_new_uint(timing_lport);
         plist_dict_set_item(res_root_node, "timingPort", res_timing_port_node);
@@ -1097,6 +1097,16 @@ raop_handler_setup(raop_conn_t *conn,
                 plist_get_uint_val(req_stream_control_port_node, &uint_val);
                 remote_cport = (unsigned short) uint_val;   /* must != 0 to activate audio resend requests */
 
+                {   /* Glidecast: a sender that gives the audio key directly (pyatv, Home Assistant) */
+                    extern unsigned char gc_hk_audio_shk[32];
+                    extern int gc_hk_audio_shk_set;
+                    plist_t shk = plist_dict_get_item(req_stream_node, "shk");
+                    char *k = NULL; uint64_t klen = 0;
+                    if (PLIST_IS_DATA(shk)) plist_get_data_val(shk, &k, &klen);
+                    gc_hk_audio_shk_set = k && klen == 32;
+                    if (gc_hk_audio_shk_set) memcpy(gc_hk_audio_shk, k, 32);
+                    plist_mem_free(k);
+                }
                 plist_t req_stream_ct_node = plist_dict_get_item(req_stream_node, "ct");
                 plist_get_uint_val(req_stream_ct_node, &uint_val);
                 ct = (unsigned char) uint_val;

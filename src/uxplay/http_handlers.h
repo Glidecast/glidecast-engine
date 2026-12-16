@@ -19,6 +19,7 @@
 #include "airplay_video.h"
 #include "fcup_request.h"
 extern void (*gc_hls_master_hook)(const char *playlist);   /* Glidecast */
+extern void (*gc_media_selection_hook)(const char *xml);  /* Glidecast: sender's audio/subtitle choice */
 extern void (*gc_play_app_hook)(const char *app);          /* Glidecast */
 
 static void
@@ -189,6 +190,25 @@ http_handler_set_property(raop_conn_t *conn,
 
     */
 
+    /* Glidecast: show what the sender chose for audio language and subtitles (languages only, no keys) */
+    if (!strcmp(property, "selectedMediaArray")) {
+        int n = 0;
+        const char *body = http_request_get_data(request, &n);
+        plist_t root = NULL;
+        if (body && n > 0) plist_from_memory(body, n, &root, NULL);
+        if (root) {
+            char *xml = NULL; uint32_t xl = 0;
+            plist_to_xml(root, &xml, &xl);
+            if (xml) {
+                for (uint32_t o = 0; o < xl; o += 700)
+                    logger_log(raop->logger, LOGGER_INFO, "selectedMediaArray[%u]: %.700s", o / 700, xml + o);
+                if (gc_media_selection_hook) gc_media_selection_hook(xml);
+                plist_mem_free(xml);
+            }
+            plist_free(root);
+        }
+    }
+
     if (!strcmp(property, "actionAtItemEnd") ||
         !strcmp(property, "selectedMediaArray") ||
         !strcmp(property, "reverseEndTime") ||
@@ -319,6 +339,7 @@ http_handler_playback_info(raop_conn_t *conn, http_request_t *request, http_resp
     playback_info_t playback_info;
 
     playback_info.stallcount = 0;
+    playback_info.ended = false;
     //playback_info.playback_buffer_empty = false;   // maybe  need to get this from playbin 
     //playback_info.playback_buffer_full = true;
     //ayback_info.ready_to_play = true; // ???;
@@ -351,6 +372,14 @@ http_handler_playback_info(raop_conn_t *conn, http_request_t *request, http_resp
 
     *response_datalen =  create_playback_info_plist_xml(&playback_info, response_data);
     http_response_add_header(response, "Content-Type", "text/x-apple-plist+xml");
+
+    /* Glidecast: an Apple TV tells the sender when an item plays to its end (state "stopped", reason
+     * "ended"); without it the sender's player only sees a pause and apps such as YouTube never
+     * move on to their next video */
+    if (playback_info.ended) {
+        const char *session_id = http_request_get_header(request, "X-Apple-Session-ID");
+        if (session_id) video_state_event((void *) conn, session_id, "stopped", "ended");
+    }
 }
 
 /* this handles the POST /reverse request from Client to Server on a AirPlay http channel to "Upgrade" 
@@ -856,7 +885,14 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
         logger_log(raop->logger, LOGGER_INFO, "No Start-Position-Seconds in Play request");	    
     } else {
          double start_position = 0.0;
-         plist_get_real_val(req_start_position_seconds_node, &start_position);
+         /* Glidecast: some senders (pyatv) send whole seconds as an integer */
+         if (PLIST_IS_INT(req_start_position_seconds_node)) {
+             int64_t v = 0;
+             plist_get_int_val(req_start_position_seconds_node, &v);
+             start_position = (double) v;
+         } else {
+             plist_get_real_val(req_start_position_seconds_node, &start_position);
+         }
          start_position_seconds = (float) start_position;
     }
     set_start_position_seconds(airplay_video, (float) start_position_seconds);

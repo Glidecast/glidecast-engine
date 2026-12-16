@@ -36,7 +36,7 @@
 #include "uxplay/logger.h"
 #include "uxplay/global.h"
 
-#define TAG "GlidecastEngine"
+#define TAG "AirFrameEngine"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN, TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
@@ -82,6 +82,7 @@ static raop_t  *g_raop;
 static dnssd_t *g_dnssd;
 static int      g_connections;
 static bool     g_debug;
+static bool     g_log_playinfo;   /* adb shell setprop debug.airframe.requests 1 (with the request log) */
 
 static void cb_video_process(void *cls, raop_ntp_t *ntp, video_decode_struct *d)
 {
@@ -136,9 +137,11 @@ static void cb_audio_process(void *cls, raop_ntp_t *ntp, audio_decode_struct *d)
 
 /* AirPlay video: the app that sent it, and its original HLS master playlist */
 void (*gc_hls_master_hook)(const char *playlist);
+void (*gc_media_selection_hook)(const char *xml);
 void (*gc_play_app_hook)(const char *app);
 static void on_play_app(const char *app) { LOGI("video from app: %s", app); send_str(AR_HLS_APP, app); }
 static void on_hls_master(const char *pl) { if (pl) send_raw(AR_HLS_MASTER, NULL, 0, pl, strlen(pl)); }
+static void on_media_selection(const char *xml) { if (xml) send_raw(AR_MEDIA_SELECTION, NULL, 0, xml, strlen(xml)); }
 
 static void cb_audio_flush(void *cls) { (void) cls; LOGI("audio flush (pause/seek)"); send_empty(AR_AUDIO_FLUSH); }
 static void cb_audio_set_volume(void *cls, float db) { (void) cls; send_f32(AR_VOLUME, db); }
@@ -169,7 +172,10 @@ static void cb_report_client_request(void *cls, char *id, char *model, char *nam
     (void) cls;
     LOGI("request from %s (%s) id=%s", name ? name : "?", model ? model : "?", id ? id : "-");
     *admit = true;
-    send_str(AR_CLIENT, name ? name : "");
+    /* Glidecast: "name<US>model" (US = 0x1F), so the app can tell an iPhone, iPad or Mac apart */
+    char who[256];
+    snprintf(who, sizeof who, "%s\x1f%s", name ? name : "", model ? model : "");
+    send_str(AR_CLIENT, who);
 }
 
 static void cb_audio_set_metadata(void *cls, const void *b, int n)
@@ -268,14 +274,14 @@ static void cb_get_custom_profile(void *cls, const char **p) { (void) cls; *p = 
 static pthread_mutex_t p_lock = PTHREAD_MUTEX_INITIALIZER;
 static double p_duration = 0, p_position = 0;
 static float  p_rate = 0;
-static bool   p_ended = false, p_buffering = false;
+static bool   p_ended = false, p_buffering = false, p_end_told = false;
 
 static void cb_on_video_play(void *cls, const char *loc, const float pos)
 {
     (void) cls;
     LOGI("video play %s @%.1f", loc, pos);
     pthread_mutex_lock(&p_lock);
-    p_ended = false; p_duration = 0; p_position = pos; p_rate = 1; p_buffering = true;
+    p_ended = false; p_end_told = false; p_duration = 0; p_position = pos; p_rate = 1; p_buffering = true;
     pthread_mutex_unlock(&p_lock);
     ar_buf b; arb_init(&b); arb_str(&b, loc); arb_f32(&b, pos);
     send_buf(AR_HLS_PLAY, &b, NULL, 0);
@@ -296,10 +302,13 @@ static void cb_on_video_acquire_playback_info(void *cls, playback_info_t *p)
     p->playback_buffer_empty = p_buffering;
     p->playback_buffer_full = !p_buffering;
     p->playback_likely_to_keep_up = true;
-    if (p_ended) { p->position = -1.0; p->duration = -1.0; }
+    /* finished: at the end and stopped, as an Apple TV reports it. (UxPlay's -1/-1 reads as "the
+     * receiver gave up": the YouTube app then ends AirPlay instead of playing its next video.) */
+    if (p_ended) { if (p_duration > 0) p->position = p_duration; p->rate = 0; p->playback_buffer_empty = false; p->playback_buffer_full = true;
+                   if (!p_end_told) { p->ended = true; p_end_told = true; } }
     {   /* debug: what the phone is told, when it changes */
         static double l_pos = -9; static float l_rate = -1; static bool l_buf = false;
-        if (g_debug && (p_rate != l_rate || p_buffering != l_buf || p_position < l_pos - 1 || p_position > l_pos + 5)) {
+        if ((g_debug || g_log_playinfo) && (p_rate != l_rate || p_buffering != l_buf || p_position < l_pos - 1 || p_position > l_pos + 5)) {
             LOGI("playback-info: pos %.1f / %.1f rate %.0f buffering %d ended %d", p_position, p_duration, p_rate, p_buffering, p_ended);
             l_pos = p_position; l_rate = p_rate; l_buf = p_buffering;
         }
@@ -323,11 +332,11 @@ static void cb_log(void *cls, int level, const char *msg)
 }
 
 /* AirPlay source version we report (TXT srcvers, /info sourceVersion, Server header).
- * Test override: adb shell setprop debug.glidecast.srcvers 366.0 */
+ * Test override: adb shell setprop debug.airframe.srcvers 366.0 */
 char gc_srcvers[32] = GLOBAL_VERSION;
 
 /* Same feature bits UxPlay advertises by default (uxplay.cpp start_dnssd). */
-static void set_features(dnssd_t *d)
+static void set_features(dnssd_t *d, bool h265)
 {
     static const signed char bits[32] = {
         0,1,1,0, 0,1,1,1, 0,1,1,1, 1,1,1,1, 1,1,1,1, 1,1,1,0, 0,1,0,0, 1,0,1,0 };
@@ -335,7 +344,9 @@ static void set_features(dnssd_t *d)
     /* bit 27 ("supports legacy pairing") stays ON, as on Apple TV: with it off, macOS Music asks for a
      * PIN, then falls back to AirPlay 1 (ANNOUNCE, unsupported) and fails with error -15000 */
     dnssd_set_airplay_features(d, 27, 1);
-    dnssd_set_airplay_features(d, 42, 0);   /* H.265 off for now */
+    /* H.265 for 4K only: TV chips decode H.264 4K at 30 fps at best (H.265 at 60), while at 1080p
+     * H.264 is lighter, and is what software decoders handle well */
+    dnssd_set_airplay_features(d, 42, h265 ? 1 : 0);
     dnssd_set_airplay_features(d, 0, 1);    /* video URLs (HLS + direct) */
     dnssd_set_airplay_features(d, 4, 1);
     /* AirPlay 2 ("HomeKit") pairing: senders then pair with TLV8 and encrypt the control
@@ -345,13 +356,13 @@ static void set_features(dnssd_t *d)
     dnssd_set_airplay_features(d, 46, 1);   /* HomeKit pairing and access control */
     dnssd_set_airplay_features(d, 48, 1);   /* transient pairing (when no code is required) */
 
-    /* test overrides: adb shell setprop debug.glidecast.featon 40,41 ; debug.glidecast.featoff 27 */
+    /* test overrides: adb shell setprop debug.airframe.featon 40,41 ; debug.airframe.featoff 27 */
     char v[PROP_VALUE_MAX] = {0};
-    if (__system_property_get("debug.glidecast.featon", v) > 0)
+    if (__system_property_get("debug.airframe.featon", v) > 0)
         for (char *p = v; *p; ) { int b = (int) strtol(p, &p, 10); if (b >= 0 && b < 64) dnssd_set_airplay_features(d, b, 1); while (*p == ',' || *p == ' ') p++; if (!(*p >= '0' && *p <= '9')) break; }
-    if (__system_property_get("debug.glidecast.featoff", v) > 0)
+    if (__system_property_get("debug.airframe.featoff", v) > 0)
         for (char *p = v; *p; ) { int b = (int) strtol(p, &p, 10); if (b >= 0 && b < 64) dnssd_set_airplay_features(d, b, 0); while (*p == ',' || *p == ' ') p++; if (!(*p >= '0' && *p <= '9')) break; }
-    if (__system_property_get("debug.glidecast.srcvers", v) > 0) snprintf(gc_srcvers, sizeof gc_srcvers, "%s", v);
+    if (__system_property_get("debug.airframe.srcvers", v) > 0) snprintf(gc_srcvers, sizeof gc_srcvers, "%s", v);
 }
 
 /* ------------------------------------------------------------------ start / stop */
@@ -372,7 +383,8 @@ static int start_receiver(const char *name, const char *keyfile, const unsigned 
     /* pin_pw 1: advertise "code required" (pw=true, sf=0x8c), as an Apple TV set to require it */
     g_dnssd = dnssd_init(name, (int) strlen(name), (const char *) hw, 6, require_code ? 1 : 0, &err);
     if (!g_dnssd || err) { LOGE("dnssd_init failed %d", err); return -1; }
-    set_features(g_dnssd);
+    set_features(g_dnssd, height > 1080);
+    LOGI("advertising %dx%d at %d fps, %s", width, height, fps, height > 1080 ? "H.265 and H.264" : "H.264");
 
     raop_callbacks_t cbs;
     memset(&cbs, 0, sizeof(cbs));
@@ -408,6 +420,7 @@ static int start_receiver(const char *name, const char *keyfile, const unsigned 
     raop_set_plist(g_raop, "hls", 1);
     if (require_code) raop_set_plist(g_raop, "pin", 0);   /* 0: a fresh random code for each pairing */
     gc_hls_master_hook = on_hls_master;
+    gc_media_selection_hook = on_media_selection;
     gc_play_app_hook = on_play_app;
     raop_set_lang(g_raop, NULL, NULL, "en-US");
 
@@ -449,6 +462,7 @@ static void handle(uint32_t type, const uint8_t *p, size_t n)
         bool require_code = ard_u8(&r);
         int w = ard_i32(&r), h = ard_i32(&r), fps = ard_i32(&r);
         g_debug = ard_u8(&r);
+        { char v[PROP_VALUE_MAX] = {0}; __system_property_get("debug.airframe.requests", v); g_log_playinfo = v[0] == '1'; }
         if (r.err) { LOGE("bad CONFIG"); int32_t port = -1; send_fields(AR_READY, &port, 4); return; }
         int32_t port = start_receiver(name, keyfile, hw, require_code, w, h, fps);
         send_fields(AR_READY, &port, 4);

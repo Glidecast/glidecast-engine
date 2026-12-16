@@ -112,3 +112,31 @@ int fcup_request(void *conn_opaque, const char *media_url, const char *client_se
                send_len, socket_fd);
     return 0;
 }
+
+/* Glidecast: a video state event on the reverse channel, as an Apple TV sends it */
+int video_state_event(void *conn_opaque, const char *client_session_id, const char *state, const char *reason) {
+    raop_conn_t *conn = (raop_conn_t *) conn_opaque;
+    raop_t *raop = conn->raop;
+    plist_t root = plist_new_dict();
+    plist_dict_set_item(root, "category", plist_new_string("video"));
+    plist_dict_set_item(root, "sessionID", plist_new_uint(1));
+    plist_dict_set_item(root, "state", plist_new_string(state));
+    if (reason) plist_dict_set_item(root, "reason", plist_new_string(reason));
+    char *plist_xml = NULL;
+    uint32_t len = 0;
+    plist_to_xml(root, &plist_xml, &len);
+    plist_free(root);
+    http_response_t *request = http_response_create();
+    http_response_reverse_request_init(request, "POST", "/event", "HTTP/1.1");
+    http_response_add_header(request, "X-Apple-Session-ID", client_session_id);
+    http_response_add_header(request, "Content-Type", "text/x-apple-plist+xml");
+    http_response_finish(request, plist_xml, (int) len);
+    plist_mem_free(plist_xml);
+    int requestlen = 0;
+    const char *data = http_response_get_data(request, &requestlen);
+    int sent = httpd_send_by_type(raop->httpd, CONNECTION_TYPE_EVENT, 1, data, requestlen);
+    http_response_destroy(request);
+    logger_log(raop->logger, LOGGER_INFO, "video event %s%s%s %s", state, reason ? " / " : "", reason ? reason : "",
+               sent < 0 ? "not sent" : "sent");
+    return sent < 0 ? -1 : 0;
+}

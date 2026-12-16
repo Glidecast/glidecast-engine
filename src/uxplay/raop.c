@@ -14,6 +14,7 @@
  * modified by fduncanh 2021-23
  */
 
+#include <sys/system_properties.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -147,6 +148,7 @@ typedef struct raop_conn_s raop_conn_t;
 #include "gc_access.h"
 char gc_pi[40] = AIRPLAY_PI;   /* Glidecast: this receiver's pairing identity (set in raop_init2) */
 
+#include "gc_event.h"
 #include "raop_handlers.h"
 #include "http_handlers.h"
 #include "gc_raop1.h"
@@ -216,6 +218,54 @@ conn_init(void *opaque, unsigned char *local, int locallen, unsigned char *remot
     return conn;
 }
 
+/* Glidecast: the AirPlay video commands (HTTP/1.1, and over RTSP as an Apple TV takes them) */
+static raop_handler_t
+http_table(raop_t *raop, http_request_t *request, const char *method, const char *url)
+{
+    raop_handler_t handler = NULL;
+        if (!strcmp(method, "POST")) {
+            if (!strcmp(url, "/reverse")) {
+                handler = &http_handler_reverse;
+            } else if (!strcmp(url, "/play")) {
+                handler = &http_handler_play;
+            } else if (!strncmp (url, "/getProperty?", strlen("/getProperty?"))) {
+                handler = &http_handler_get_property;
+            } else if (!strncmp(url, "/scrub?", strlen("/scrub?"))) {
+                handler = &http_handler_scrub;
+            } else if (!strncmp(url, "/rate?", strlen("/rate?"))) {
+                handler = &http_handler_rate;
+            } else if (!strcmp(url, "/stop")) {
+                handler = &http_handler_stop;
+            } else if (!strcmp(url, "/action")) {
+                handler = &http_handler_action;
+            } else if (!strcmp(url, "/fp-setup2")) {
+                handler = &http_handler_fpsetup2;
+            /* Glidecast: an Apple TV also pairs over HTTP/1.1, which senders such as pyatv and
+             * Home Assistant use; the same handlers and checks as over RTSP */
+            } else if (!strcmp(url, "/pair-pin-start")) {
+                handler = &raop_handler_pairpinstart;
+            } else if (!strcmp(url, "/pair-setup")) {
+                handler = gc_is_hk_request(request) ? &gc_hk_pairsetup : &raop_handler_pairsetup;
+            } else if (!strcmp(url, "/pair-verify")) {
+                handler = gc_is_hk_request(request) ? &gc_hk_pairverify : &raop_handler_pairverify;
+            }
+        } else if (!strcmp(method, "GET")) {
+            if (!strcmp(url, "/info")) {
+                handler = &raop_handler_info;
+            } else if (!strcmp(url, "/server-info")) {
+                raop->hls_pending = true;
+                handler = &http_handler_server_info;
+            } else if (!strcmp(url, "/playback-info")) {
+                handler = &http_handler_playback_info;
+            }
+        } else if (!strcmp(method, "PUT")) {
+            if (!strncmp (url, "/setProperty?", strlen("/setProperty?"))) {
+                handler = &http_handler_set_property;
+            }
+        }
+    return handler;
+}
+
 static void
 conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     char *response_data = NULL;
@@ -248,6 +298,17 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
 
     if (!method  || !url || !protocol) {
         return;
+    }
+
+    /* AirFrame test aid: adb shell setprop debug.airframe.requests 1 logs each request's method and
+     * path (no query, headers or body, so no keys or tokens), to see how a sender drives playback */
+    {
+        static int log_requests = -1;
+        if (log_requests < 0) { char v[PROP_VALUE_MAX] = {0}; __system_property_get("debug.airframe.requests", v); log_requests = v[0] == '1'; }
+        if (log_requests && strncmp(url, "/feedback", 9) != 0) {
+            size_t n = strcspn(url, "?");
+            logger_log(raop->logger, LOGGER_INFO, "request %s %.*s", method, (int) (n > 80 ? 80 : n), url);
+        }
     }
 
 #define MAX_HDR_FIELDS 20
@@ -472,40 +533,15 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             handler = &raop_handler_flush;
         } else if (!strcmp(method, "TEARDOWN")) {
             handler = &raop_handler_teardown;
-        } else {
+        }
+        /* Glidecast: an Apple TV also takes the AirPlay video commands (/play, /playback-info,
+         * /setProperty, ...) over RTSP, as pyatv (Home Assistant) sends them */
+        if (!handler) handler = http_table(raop, request, method, url);
+        if (!handler && strcmp(method, "POST") && strcmp(method, "GET")) {
             http_response_init(*response, protocol, 501, "Not Implemented");
         }
     } else if (!hls_request && !strcmp(protocol, "HTTP/1.1")) {
-        if (!strcmp(method, "POST")) {
-            if (!strcmp(url, "/reverse")) {
-                handler = &http_handler_reverse;
-            } else if (!strcmp(url, "/play")) {
-                handler = &http_handler_play;
-            } else if (!strncmp (url, "/getProperty?", strlen("/getProperty?"))) {
-                handler = &http_handler_get_property;
-            } else if (!strncmp(url, "/scrub?", strlen("/scrub?"))) {
-                handler = &http_handler_scrub;
-            } else if (!strncmp(url, "/rate?", strlen("/rate?"))) {
-                handler = &http_handler_rate;
-            } else if (!strcmp(url, "/stop")) {
-                handler = &http_handler_stop;
-            } else if (!strcmp(url, "/action")) {
-                handler = &http_handler_action;
-            } else if (!strcmp(url, "/fp-setup2")) {
-                handler = &http_handler_fpsetup2;
-            }
-        } else if (!strcmp(method, "GET")) {
-            if (!strcmp(url, "/server-info")) {
-                raop->hls_pending = true;
-                handler = &http_handler_server_info;
-            } else if (!strcmp(url, "/playback-info")) {
-                handler = &http_handler_playback_info;
-            }
-        } else if (!strcmp(method, "PUT")) {
-            if (!strncmp (url, "/setProperty?", strlen("/setProperty?"))) {
-                handler = &http_handler_set_property;
-            }
-        }
+        handler = http_table(raop, request, method, url);
     } else if (hls_request) {
         handler = &http_handler_hls;
     }

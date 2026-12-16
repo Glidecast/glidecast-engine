@@ -597,6 +597,8 @@ httpd_thread(void *arg)
                 }
                 continue;
             }
+            char *next = NULL;   /* Glidecast: a following request that came in the same read */
+            parse_again:
             /* Parse HTTP request from data read from connection */	    
             ret = http_request_add_data(connection->request, rdata, (size_t) recv_datalen);
             if (http_request_has_error(connection->request)) {
@@ -607,11 +609,15 @@ httpd_thread(void *arg)
                            data);
                 free (data);
                 free(plain);
+                free(next);
+                next = NULL;
                 httpd_remove_connection(httpd, connection, 0);
                 continue;
             }
             free(plain);
             plain = NULL;
+            free(next);          /* the parser has copied what it needs */
+            next = NULL;
 
             /* If request is finished, process and deallocate */
             if (http_request_is_complete(connection->request)) {
@@ -683,8 +689,20 @@ httpd_thread(void *arg)
 
 		// destroy the request unless the connection is CONNECTION_TYPE_EVENT, in which case it persists until the connection ends
                 if (connection->type != CONNECTION_TYPE_EVENT) {
+                    size_t rest_len = 0;
+                    char *rest = http_request_take_rest(connection->request, &rest_len);
                     http_request_destroy(connection->request);
                     connection->request = NULL;
+                    next = rest;
+                    if (next && connection->connected) {
+                        connection->request = http_request_init();
+                        assert(connection->request);
+                        rdata = next;
+                        recv_datalen = (int) rest_len;
+                        goto parse_again;
+                    }
+                    free(next);
+                    next = NULL;
                 }
 
             } else {
